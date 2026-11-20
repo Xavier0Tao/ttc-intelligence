@@ -6,6 +6,10 @@ ingestion-service/*.exe
 target/
 *.class
 
+# Python
+__pycache__/
+*.pyc
+
 # Node
 node_modules/
 dist/
