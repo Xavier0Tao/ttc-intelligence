@@ -13,12 +13,11 @@ export default function DelayPanel({ delays, onHoverRoute }) {
   const rows = useMemo(() => {
     const list = Array.from(delays.values());
     list.sort((a, b) => {
-      const va = sortKey === 'route_id' ? a.route_id : a.delay_score;
-      const vb = sortKey === 'route_id' ? b.route_id : b.delay_score;
       if (sortKey === 'route_id') {
-        return sortDir * String(va).localeCompare(String(vb), undefined, { numeric: true });
+        const byRoute = String(a.route_id).localeCompare(String(b.route_id), undefined, { numeric: true });
+        return sortDir * (byRoute !== 0 ? byRoute : a.direction_id - b.direction_id);
       }
-      return sortDir * (va - vb);
+      return sortDir * (a.delay_score - b.delay_score);
     });
     return list;
   }, [delays, sortKey, sortDir]);
@@ -36,7 +35,7 @@ export default function DelayPanel({ delays, onHoverRoute }) {
 
   return (
     <div className="panel delay-panel">
-      <h2>Route delays <span className="hint">(hover a row to see stops)</span></h2>
+      <h2>Route delays <span className="hint">(per direction · hover a row to see stops)</span></h2>
       <table>
         <thead>
           <tr>
@@ -48,11 +47,21 @@ export default function DelayPanel({ delays, onHoverRoute }) {
         <tbody>
           {rows.map((d) => (
             <tr
-              key={d.route_id}
+              key={`${d.route_id}:${d.direction_id}`}
               onMouseEnter={() => onHoverRoute(d.route_id)}
               onMouseLeave={() => onHoverRoute(null)}
             >
-              <td className="route-cell">{d.route_id}</td>
+              <td className="route-cell">
+                {d.route_id}
+                <span className="dir-badge" title={`direction ${d.direction_id}`}>
+                  {d.direction_id === 0 ? '→' : '←'}
+                </span>
+                {d.bunching && (
+                  <span className="bunch-badge" title="Vehicles bunched: a tight cluster with a long gap elsewhere">
+                    bunched
+                  </span>
+                )}
+              </td>
               <td className={scoreClass(d.delay_score)}>
                 {d.delay_score > 0 ? '+' : ''}{d.delay_score?.toFixed(2)}
               </td>

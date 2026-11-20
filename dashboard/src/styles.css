@@ -82,6 +82,19 @@ html, body, #root {
 .delay-panel tbody tr:hover { background: #ffe9e7; cursor: default; }
 
 .route-cell { font-weight: 700; }
+.dir-badge { margin-left: 5px; font-weight: 400; color: #90a4ae; }
+.bunch-badge {
+  margin-left: 6px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #fff;
+  background: #ef6c00;
+  border-radius: 3px;
+  vertical-align: middle;
+}
 .score-bad { color: #c62828; font-weight: 700; }
 .score-ahead { color: #1565c0; }
 .score-ok { color: #2e7d32; }

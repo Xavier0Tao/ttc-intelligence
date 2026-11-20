@@ -15,6 +15,10 @@ const STALE_VEHICLE_MS = 180_000;
 const BACKOFF_START_MS = 1000;
 const BACKOFF_CAP_MS = 30000;
 
+// Delays are computed per route AND direction, so a route has up to two rows;
+// key them by both so the two directions don't overwrite each other.
+const delayKey = (d) => `${d.route_id}:${d.direction_id}`;
+
 function emptyPending() {
   return {
     vehicles: new Map(),
@@ -45,14 +49,19 @@ export default function useLiveFeed() {
   const disposedRef = useRef(false);
 
   const applySnapshot = useCallback((snap) => {
-    const toMap = (items, key, stamp) => {
+    const toMap = (items, keyFn, stamp) => {
       const m = new Map();
-      (items || []).forEach((x) => x && x[key] && m.set(x[key], stamp ? { ...x, _seenAtMs: Date.now() } : x));
+      (items || []).forEach((x) => {
+        if (!x) return;
+        const k = typeof keyFn === 'function' ? keyFn(x) : x[keyFn];
+        if (k == null) return;
+        m.set(k, stamp ? { ...x, _seenAtMs: Date.now() } : x);
+      });
       return m;
     };
     pendingRef.current = emptyPending();
     setVehicles(toMap(snap.vehicles, 'vehicle_id', true));
-    setDelays(toMap(snap.delays, 'route_id'));
+    setDelays(toMap(snap.delays, delayKey));
     setAlerts(toMap(snap.alerts, 'alert_id'));
     setRipples(toMap(snap.ripples, 'ripple_id'));
   }, []);
@@ -98,7 +107,7 @@ export default function useLiveFeed() {
             if (d?.vehicle_id) p.crowding.set(d.vehicle_id, d);
             break;
           case 'delay_update':
-            if (d?.route_id) p.delays.set(d.route_id, d);
+            if (d?.route_id != null && d?.direction_id != null) p.delays.set(delayKey(d), d);
             break;
           case 'alert_update':
             if (d?.alert_id) p.alerts.set(d.alert_id, d);

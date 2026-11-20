@@ -1,9 +1,10 @@
 """One-shot loader for TTC static GTFS data.
 
 Downloads the City of Toronto's merged GTFS zip (all modes: subway,
-streetcar, bus), computes scheduled headway per route per hour of day, maps
-which surface routes feed each subway station, and loads the results into
-TimescaleDB. Safe to re-run: every table is fully refreshed.
+streetcar, bus), computes scheduled headway per route per hour of day and
+one-way travel time per route per direction, maps which surface routes feed
+each subway station, and loads the results into TimescaleDB. Safe to re-run:
+every table is fully refreshed.
 """
 
 import csv
@@ -14,6 +15,7 @@ import sys
 import zipfile
 from collections import defaultdict
 from datetime import date
+from statistics import median
 
 import psycopg2
 import psycopg2.extras
@@ -73,6 +75,17 @@ def parse_hour(gtfs_time):
     """GTFS times can exceed 24:00:00 for trips running past midnight."""
     hour = int(gtfs_time.split(":", 1)[0])
     return hour % 24
+
+
+def parse_seconds(gtfs_time):
+    """GTFS clock time to seconds since the service-day start.
+
+    GTFS times can exceed 24:00:00 for trips running past midnight; we keep the
+    raw hour (no modulo) so a trip's last-stop time stays greater than its
+    first-stop time and the subtraction gives a correct duration.
+    """
+    h, m, s = gtfs_time.split(":")
+    return int(h) * 3600 + int(m) * 60 + int(s)
 
 
 def select_weekday_services(zf):
@@ -242,11 +255,12 @@ def main():
     all_trip_to_route = {trip_id: route_id for trip_id, route_id, _ in all_trips}
 
     print("parsing stop_times.txt (streaming, this is the big one) ...", flush=True)
-    # One pass accumulates two things: the first stop of each trip (lowest
-    # stop_sequence + its arrival_time) for headway computation, and the set
-    # of routes serving each stop (across all service days) for the
-    # feeder-route mapping.
+    # One pass accumulates three things: the first and last stop of each trip
+    # (by stop_sequence, with arrival_time) for headway and travel-time
+    # computation, and the set of routes serving each stop (across all service
+    # days) for the feeder-route mapping.
     trip_first_arrival = {}
+    trip_last_arrival = {}
     stop_routes = defaultdict(set)
     # (route short name, direction) -> [(stop_sequence, stop_id)] from that
     # pair's single representative trip (dominant shape) only.
@@ -273,6 +287,9 @@ def main():
         current = trip_first_arrival.get(trip_id)
         if current is None or seq < current[0]:
             trip_first_arrival[trip_id] = (seq, arrival)
+        latest = trip_last_arrival.get(trip_id)
+        if latest is None or seq > latest[0]:
+            trip_last_arrival[trip_id] = (seq, arrival)
     print(f"  {rows} stop_time rows, {len(trip_first_arrival)} trips with arrivals, "
           f"{len(stop_routes)} stops with service", flush=True)
 
@@ -318,6 +335,31 @@ def main():
     }
     print(f"computed {len(headways)} (route, hour) headway entries", flush=True)
 
+    # One-way travel time per (route short name, direction): the median over
+    # that pair's weekday trips of (last stop arrival - first stop arrival).
+    # The delay predictor needs this as a time scale: an actual headway is
+    # travel_time / (vehicles currently running that direction), so without a
+    # realistic trip duration the "actual headway" is meaningless. Median (not
+    # mean) shrugs off the occasional short-turn or malformed trip.
+    trip_durations = defaultdict(list)
+    for trip_id, (_, first_arrival) in trip_first_arrival.items():
+        latest = trip_last_arrival.get(trip_id)
+        mapping = trip_to_route.get(trip_id)
+        if latest is None or mapping is None:
+            continue
+        route_id, direction = mapping
+        if route_id not in routes:
+            continue
+        minutes = (parse_seconds(latest[1]) - parse_seconds(first_arrival)) / 60.0
+        if minutes <= 0:
+            continue
+        short_name = routes[route_id][0] or route_id
+        dir_int = int(direction) if direction.strip() else 0
+        trip_durations[(short_name, dir_int)].append(minutes)
+
+    travel_times = {key: median(vals) for key, vals in trip_durations.items()}
+    print(f"computed {len(travel_times)} (route, direction) travel-time entries", flush=True)
+
     station_ids, feeders = compute_feeder_routes(stops, stop_routes, routes)
     print(f"computed {len(feeders)} feeder-route relationships "
           f"for {len(station_ids)} subway stations (radius {FEEDER_RADIUS_M}m)", flush=True)
@@ -357,6 +399,17 @@ def main():
 
         cur.execute(
             """
+            CREATE TABLE IF NOT EXISTS route_travel_times (
+              route_id TEXT NOT NULL,
+              direction_id INTEGER NOT NULL,
+              travel_minutes DOUBLE PRECISION NOT NULL,
+              PRIMARY KEY (route_id, direction_id)
+            );
+            """
+        )
+
+        cur.execute(
+            """
             CREATE TABLE IF NOT EXISTS station_feeder_routes (
               station_id TEXT NOT NULL,
               station_name TEXT NOT NULL,
@@ -390,6 +443,7 @@ def main():
         cur.execute("DELETE FROM scheduled_headways;")
         cur.execute("DELETE FROM trips;")
         cur.execute("DELETE FROM station_feeder_routes;")
+        cur.execute("DELETE FROM route_travel_times;")
 
         psycopg2.extras.execute_values(
             cur,
@@ -414,6 +468,17 @@ def main():
             "INSERT INTO trips (trip_id, route_id, direction_id) VALUES %s ON CONFLICT (trip_id) DO NOTHING",
             all_trips,
             page_size=5000,
+        )
+
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO route_travel_times (route_id, direction_id, travel_minutes) VALUES %s "
+            "ON CONFLICT (route_id, direction_id) DO UPDATE SET travel_minutes = EXCLUDED.travel_minutes",
+            [
+                (route, direction, round(minutes, 2))
+                for (route, direction), minutes in travel_times.items()
+            ],
+            page_size=1000,
         )
 
         for route_id, (short_name, route_type) in routes.items():
@@ -441,8 +506,9 @@ def main():
     conn.close()
 
     print(f"\nloaded {len(routes)} routes, {len(all_trips)} trips, "
-          f"{len(headways)} scheduled headway rows, and {len(feeders)} "
-          f"feeder-route rows ({len(station_ids)} subway stations) into TimescaleDB")
+          f"{len(headways)} scheduled headway rows, {len(travel_times)} "
+          f"travel-time rows, and {len(feeders)} feeder-route rows "
+          f"({len(station_ids)} subway stations) into TimescaleDB")
 
     # Sanity check: feeder routes for Bloor-Yonge
     print("\nBloor-Yonge feeder routes (surface routes within "
@@ -469,6 +535,16 @@ def main():
             found = True
     if not found:
         print("  (no headway entries found for route 504)")
+
+    print("\nroute 504 (King) one-way travel time by direction:")
+    found = False
+    for direction in (0, 1):
+        tt = travel_times.get(("504", direction))
+        if tt is not None:
+            print(f"  direction {direction}: {tt:.1f} min")
+            found = True
+    if not found:
+        print("  (no travel-time entries found for route 504)")
 
 
 if __name__ == "__main__":

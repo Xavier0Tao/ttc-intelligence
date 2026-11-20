@@ -61,10 +61,14 @@ public class KafkaTopicListeners {
             properties = "auto.offset.reset=latest")
     public void onDelayPrediction(String json) {
         String routeId = extractField(json, "route_id");
-        if (routeId == null) {
+        String directionId = extractField(json, "direction_id");
+        if (routeId == null || directionId == null) {
             return;
         }
-        redis.putDelay(routeId, json);
+        // Delay is computed per route+direction, so each direction gets its own
+        // Redis key; keying by route alone would let the two directions
+        // overwrite each other.
+        redis.putDelay(routeId + ":" + directionId, json);
         ws.broadcast("delay_update", json);
     }
 

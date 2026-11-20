@@ -16,7 +16,7 @@ import org.springframework.stereotype.Service;
  * <pre>
  *   vehicle:{vehicle_id}  latest position JSON        TTL 120s (silent vehicles drop off the map)
  *   crowding:{vehicle_id} latest crowding JSON        TTL 600s (crowding windows close every 5 min)
- *   delay:{route_id}      latest delay-score JSON     no TTL (overwritten by the next window)
+ *   delay:{route_id}:{dir} latest delay-score JSON     no TTL (overwritten by the next window)
  *   alert:{alert_id}      latest service alert JSON   no TTL (persist until TTC resolves them)
  *   ripple:{ripple_id}    latest cascade alert JSON   TTL 30 min (ripples clear themselves)
  * </pre>
@@ -49,8 +49,8 @@ public class RedisStateService {
         redis.opsForValue().set("crowding:" + vehicleId, json, CROWDING_TTL);
     }
 
-    public void putDelay(String routeId, String json) {
-        redis.opsForValue().set("delay:" + routeId, json);
+    public void putDelay(String routeDirectionKey, String json) {
+        redis.opsForValue().set("delay:" + routeDirectionKey, json);
     }
 
     public void putAlert(String alertId, String json) {

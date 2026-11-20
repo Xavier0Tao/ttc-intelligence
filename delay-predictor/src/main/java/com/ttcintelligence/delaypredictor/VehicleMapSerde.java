@@ -4,24 +4,24 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.HashSet;
-import java.util.Set;
+import java.util.HashMap;
+import java.util.Map;
 import org.apache.kafka.common.serialization.Deserializer;
 import org.apache.kafka.common.serialization.Serde;
 import org.apache.kafka.common.serialization.Serializer;
 
 /**
- * JSON-backed Serde for the per-window set of vehicle ids, used by the
- * windowed aggregation's state store and changelog topic.
+ * JSON-backed Serde for the per-window map of vehicle_id to latest snapshot,
+ * used by the windowed aggregation's state store and changelog topic.
  */
-public class StringSetSerde implements Serde<Set<String>> {
+public class VehicleMapSerde implements Serde<Map<String, VehicleSnapshot>> {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final TypeReference<HashSet<String>> TYPE = new TypeReference<>() {
+    private static final TypeReference<HashMap<String, VehicleSnapshot>> TYPE = new TypeReference<>() {
     };
 
     @Override
-    public Serializer<Set<String>> serializer() {
+    public Serializer<Map<String, VehicleSnapshot>> serializer() {
         return (topic, data) -> {
             if (data == null) {
                 return null;
@@ -35,7 +35,7 @@ public class StringSetSerde implements Serde<Set<String>> {
     }
 
     @Override
-    public Deserializer<Set<String>> deserializer() {
+    public Deserializer<Map<String, VehicleSnapshot>> deserializer() {
         return (topic, bytes) -> {
             if (bytes == null) {
                 return null;
