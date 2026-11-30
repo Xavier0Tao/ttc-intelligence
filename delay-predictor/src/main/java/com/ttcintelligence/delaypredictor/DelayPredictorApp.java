@@ -36,6 +36,8 @@ import org.apache.kafka.streams.kstream.Produced;
 import org.apache.kafka.streams.kstream.Suppressed;
 import org.apache.kafka.streams.kstream.TimeWindows;
 import org.apache.kafka.streams.kstream.Windowed;
+import org.apache.kafka.streams.state.WindowStore;
+import org.apache.kafka.common.utils.Bytes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -175,7 +177,10 @@ public class DelayPredictorApp {
                     return direction == null ? null : vp.getRouteId() + ":" + direction;
                 })
                 .filter((routeDirection, vp) -> routeDirection != null)
-                .groupByKey(Grouped.with(Serdes.String(), vehicleSerde))
+                // Internal topics and stores are named explicitly. Auto-generated
+                // names embed operator positions, so any future edit to the
+                // topology would otherwise silently rename them and orphan state.
+                .groupByKey(Grouped.with("vehicles-by-route-direction", Serdes.String(), vehicleSerde))
                 .windowedBy(TimeWindows.ofSizeAndGrace(WINDOW_SIZE, WINDOW_GRACE))
                 .aggregate(
                         HashMap::new,
@@ -187,8 +192,12 @@ public class DelayPredictorApp {
                             }
                             return vehicles;
                         },
-                        Materialized.with(Serdes.String(), new VehicleMapSerde()))
-                .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded()))
+                        Materialized.<String, Map<String, VehicleSnapshot>, WindowStore<Bytes, byte[]>>as(
+                                        "vehicles-per-window")
+                                .withKeySerde(Serdes.String())
+                                .withValueSerde(new VehicleMapSerde()))
+                .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded())
+                        .withName("until-window-closes"))
                 .toStream()
                 .map((windowedKey, vehicles) -> KeyValue.pair(
                         windowedKey.key(), toPrediction(windowedKey, vehicles, reference.get())))

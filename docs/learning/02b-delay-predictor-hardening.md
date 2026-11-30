@@ -261,8 +261,13 @@ on a 2-connection pool.
    `shape_stops`, and adds `trips.shape_id`. It's safe to re-run. Until you do,
    the predictor falls back to route-level schedules and skips bunching.
 2. Rebuild delay-predictor. The application id is unchanged
-   (`delay-predictor-v2`), so it resumes from its committed offsets. The window
-   store's old entries lack `trip_id` and age out on their own.
+   (`delay-predictor-v2`), so it resumes from its committed offsets. The
+   repartition topic, window store and suppression buffer now have explicit
+   names (`vehicles-by-route-direction`, `vehicles-per-window`,
+   `until-window-closes`) instead of auto-generated ones, so this one deploy
+   starts them fresh: the window open at deploy time is lost, and the old
+   auto-named internal topics are left behind (safe to delete). Future topology
+   edits won't rename them again.
 3. `cd delay-predictor && mvn test` runs the 15 tests.
 
 ## Output fields added
