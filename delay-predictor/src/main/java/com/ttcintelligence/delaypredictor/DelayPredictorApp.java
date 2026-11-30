@@ -10,13 +10,17 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.apache.kafka.common.serialization.Serde;
 import org.apache.kafka.common.serialization.Serdes;
 import org.apache.kafka.streams.KafkaStreams;
@@ -32,41 +36,44 @@ import org.apache.kafka.streams.kstream.Produced;
 import org.apache.kafka.streams.kstream.Suppressed;
 import org.apache.kafka.streams.kstream.TimeWindows;
 import org.apache.kafka.streams.kstream.Windowed;
+import org.apache.kafka.streams.state.WindowStore;
+import org.apache.kafka.common.utils.Bytes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Kafka Streams application that estimates the actual headway per route and
  * direction over 5-minute tumbling windows, compares it against the scheduled
- * headway, and publishes a JSON delay score (plus a bunching flag) per
- * route+direction per window to the delay-predictions topic.
+ * headway for that same direction, and publishes a JSON delay score (plus a
+ * bunching flag) per route+direction per window to the delay-predictions topic.
  *
  * <p>Actual headway is estimated as {@code travel_time / vehicles_running},
- * where travel_time is the route's median one-way trip duration (loaded from
- * TimescaleDB) and vehicles_running is the number of distinct vehicles seen on
- * that route+direction in the window. Intuitively: if a 40-minute route is run
- * by 8 vehicles one direction, they are ~5 minutes apart; if service thins to 4
- * vehicles the gap doubles to ~10 minutes, which is a real, detectable delay.
+ * where travel_time is the route's median one-way trip duration and
+ * vehicles_running is the number of distinct vehicles that reported a GPS fix
+ * on that route+direction during the window. If a 40-minute route is run by 8
+ * vehicles one way, they are ~5 minutes apart; if service thins to 4 the gap
+ * doubles to ~10 minutes, which is a real, detectable delay.
  *
- * <p>Headway is computed per direction (the two directions have independent
- * vehicle spacing), so the output is keyed by {@code "{routeId}:{directionId}"}.
- * Direction is resolved from the static-GTFS trips table because the TTC
- * GTFS-RT feed does not populate it.
+ * <p>Windows are in <b>event time</b>: the vehicle's GPS timestamp, via
+ * {@link VehiclePositionTimestampExtractor}, not the time the record reached
+ * Kafka.
+ *
+ * <p>All static-GTFS reference data (directions, travel times, schedules, stop
+ * patterns) lives in an in-memory {@link ReferenceData} snapshot behind an
+ * {@link AtomicReference}. It is loaded at startup and refreshed in the
+ * background; the stream thread never waits on the database.
  */
 public class DelayPredictorApp {
 
     private static final Logger log = LoggerFactory.getLogger(DelayPredictorApp.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
-    private static final Duration WINDOW_SIZE = Duration.ofMinutes(5);
-    private static final Duration WINDOW_GRACE = Duration.ofSeconds(30);
+    static final Duration WINDOW_SIZE = Duration.ofMinutes(5);
+    // GPS fixes reach us up to ~45s after they were taken (vehicles report every
+    // ~20-30s, we poll every 15s), so records arrive out of order by roughly that
+    // much. 60s of grace keeps those; anything later is genuinely stale.
+    static final Duration WINDOW_GRACE = Duration.ofSeconds(60);
     private static final ZoneId TORONTO = ZoneId.of("America/Toronto");
-
-    // A route is "bunched" when its closest pair of consecutive vehicles is
-    // under a third of the average spacing: buses nose-to-tail while a long gap
-    // opens elsewhere. Needs >= 3 vehicles for an "average" to mean anything.
-    private static final double BUNCHING_RATIO = 0.33;
-    private static final int MIN_VEHICLES_FOR_BUNCHING = 3;
 
     public static void main(String[] args) {
         Properties config = AppConfig.load();
@@ -75,21 +82,33 @@ public class DelayPredictorApp {
         String applicationId = config.getProperty("kafka.application.id");
         String inputTopic = config.getProperty("kafka.input.topic");
         String outputTopic = config.getProperty("kafka.output.topic");
+        long refreshMinutes = Long.parseLong(config.getProperty("reference.refresh.minutes", "360"));
 
         TimescaleDBClient db = new TimescaleDBClient();
-
-        // The TTC GTFS-RT feed does not populate trip.direction_id, so we
-        // resolve direction from the static GTFS trips table instead.
-        Map<String, Integer> tripDirections = db.loadTripDirections();
-        Map<String, Double> travelTimes = db.loadRouteTravelTimes();
-        Map<String, Integer> stopCounts = db.loadRouteStopCounts();
-        if (tripDirections.isEmpty() || travelTimes.isEmpty()) {
-            log.warn("trips/travel-time reference data is empty — most windows will be "
-                    + "skipped. Run `make load-gtfs` to populate it.");
+        AtomicReference<ReferenceData> reference = new AtomicReference<>(db.loadReferenceData());
+        ReferenceData initial = reference.get();
+        if (!initial.isUsable()) {
+            log.warn("reference data is incomplete ({}) — most windows will be skipped. "
+                    + "Run `make load-gtfs` to populate it.", initial.summary());
         } else {
-            log.info("loaded {} trip->direction, {} travel-time, {} stop-count reference entries",
-                    tripDirections.size(), travelTimes.size(), stopCounts.size());
+            log.info("loaded reference data: {}", initial.summary());
         }
+        if (initial.directionHeadways().isEmpty()) {
+            log.warn("no per-direction scheduled headways found; falling back to the busier-direction "
+                    + "value per route. Re-run `make load-gtfs` to get per-direction schedules.");
+        }
+
+        // Re-read the reference tables on a timer so a re-run of the GTFS loader
+        // is picked up without a restart. The new snapshot is built off the
+        // stream thread and swapped in with one atomic write; a refresh that
+        // comes back empty (DB down mid-reload) is discarded, not swapped in.
+        ScheduledExecutorService refresher = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "reference-refresh");
+            t.setDaemon(true);
+            return t;
+        });
+        refresher.scheduleWithFixedDelay(() -> refreshReference(db, reference),
+                refreshMinutes, refreshMinutes, TimeUnit.MINUTES);
 
         Properties streamsProps = new Properties();
         streamsProps.put(StreamsConfig.APPLICATION_ID_CONFIG, applicationId);
@@ -100,19 +119,19 @@ public class DelayPredictorApp {
                 LogAndContinueExceptionHandler.class);
 
         KafkaStreams streams = new KafkaStreams(
-                buildTopology(inputTopic, outputTopic, schemaRegistryUrl, db,
-                        tripDirections, travelTimes, stopCounts),
+                buildTopology(inputTopic, outputTopic, vehiclePositionSerde(schemaRegistryUrl), reference::get),
                 streamsProps);
 
         CountDownLatch latch = new CountDownLatch(1);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            refresher.shutdownNow();
             streams.close(Duration.ofSeconds(10));
             db.close();
             latch.countDown();
         }));
 
-        log.info("starting delay-predictor: {} -> {} (bootstrap={}, schema-registry={})",
-                inputTopic, outputTopic, bootstrapServers, schemaRegistryUrl);
+        log.info("starting delay-predictor: {} -> {} (bootstrap={}, schema-registry={}, refresh every {}m)",
+                inputTopic, outputTopic, bootstrapServers, schemaRegistryUrl, refreshMinutes);
         streams.start();
         try {
             latch.await();
@@ -121,39 +140,67 @@ public class DelayPredictorApp {
         }
     }
 
-    static Topology buildTopology(
-            String inputTopic, String outputTopic, String schemaRegistryUrl, TimescaleDBClient db,
-            Map<String, Integer> tripDirections, Map<String, Double> travelTimes,
-            Map<String, Integer> stopCounts) {
+    static void refreshReference(TimescaleDBClient db, AtomicReference<ReferenceData> reference) {
+        try {
+            ReferenceData fresh = db.loadReferenceData();
+            if (fresh.isUsable()) {
+                reference.set(fresh);
+                log.info("refreshed reference data: {}", fresh.summary());
+            } else {
+                log.warn("reference refresh came back incomplete ({}); keeping the previous snapshot",
+                        fresh.summary());
+            }
+        } catch (RuntimeException e) {
+            // An exception escaping a scheduled task silently cancels all future runs.
+            log.warn("reference refresh failed; keeping the previous snapshot", e);
+        }
+    }
 
-        Serde<VehiclePosition> vehicleSerde = vehiclePositionSerde(schemaRegistryUrl);
+    /**
+     * @param reference supplies the current reference snapshot; read once per
+     *                  record or window so a refresh takes effect immediately
+     */
+    static Topology buildTopology(String inputTopic, String outputTopic, Serde<VehiclePosition> vehicleSerde,
+                                  Supplier<ReferenceData> reference) {
         StreamsBuilder builder = new StreamsBuilder();
 
-        builder.stream(inputTopic, Consumed.with(Serdes.String(), vehicleSerde))
+        builder.stream(inputTopic, Consumed.with(Serdes.String(), vehicleSerde)
+                        .withTimestampExtractor(new VehiclePositionTimestampExtractor()))
                 .filter((key, vp) -> vp != null
                         && vp.getRouteId() != null && !vp.getRouteId().isEmpty()
                         && vp.getVehicleId() != null && !vp.getVehicleId().isEmpty()
-                        && vp.getCurrentStopSequence() != null
-                        && resolveDirection(vp, tripDirections) != null)
-                .groupBy((key, vp) -> vp.getRouteId() + ":" + resolveDirection(vp, tripDirections),
-                        Grouped.with(Serdes.String(), vehicleSerde))
+                        && vp.getCurrentStopSequence() != null)
+                // Resolve direction once per record and carry it in the key, so a
+                // reference refresh can't change the answer between two lookups.
+                .selectKey((key, vp) -> {
+                    Integer direction = resolveDirection(vp, reference.get());
+                    return direction == null ? null : vp.getRouteId() + ":" + direction;
+                })
+                .filter((routeDirection, vp) -> routeDirection != null)
+                // Internal topics and stores are named explicitly. Auto-generated
+                // names embed operator positions, so any future edit to the
+                // topology would otherwise silently rename them and orphan state.
+                .groupByKey(Grouped.with("vehicles-by-route-direction", Serdes.String(), vehicleSerde))
                 .windowedBy(TimeWindows.ofSizeAndGrace(WINDOW_SIZE, WINDOW_GRACE))
                 .aggregate(
                         HashMap::new,
                         (routeDirection, vp, vehicles) -> {
                             VehicleSnapshot previous = vehicles.get(vp.getVehicleId());
                             if (previous == null || vp.getTimestamp() >= previous.timestamp) {
-                                vehicles.put(vp.getVehicleId(),
-                                        new VehicleSnapshot(vp.getCurrentStopSequence(), vp.getTimestamp()));
+                                vehicles.put(vp.getVehicleId(), new VehicleSnapshot(
+                                        vp.getTripId(), vp.getCurrentStopSequence(), vp.getTimestamp()));
                             }
                             return vehicles;
                         },
-                        Materialized.with(Serdes.String(), new VehicleMapSerde()))
-                .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded()))
+                        Materialized.<String, Map<String, VehicleSnapshot>, WindowStore<Bytes, byte[]>>as(
+                                        "vehicles-per-window")
+                                .withKeySerde(Serdes.String())
+                                .withValueSerde(new VehicleMapSerde()))
+                .suppress(Suppressed.untilWindowCloses(Suppressed.BufferConfig.unbounded())
+                        .withName("until-window-closes"))
                 .toStream()
                 .map((windowedKey, vehicles) -> KeyValue.pair(
-                        windowedKey.key(),
-                        toPrediction(windowedKey, vehicles, db, travelTimes, stopCounts)))
+                        windowedKey.key(), toPrediction(windowedKey, vehicles, reference.get())))
                 .filter((key, prediction) -> prediction != null)
                 .to(outputTopic, Produced.with(Serdes.String(), Serdes.String()));
 
@@ -164,14 +211,11 @@ public class DelayPredictorApp {
      * Resolves the direction of travel: from the event when present, otherwise
      * from the static-GTFS trip lookup. Null when neither source knows.
      */
-    private static Integer resolveDirection(VehiclePosition vp, Map<String, Integer> tripDirections) {
+    private static Integer resolveDirection(VehiclePosition vp, ReferenceData reference) {
         if (vp.getDirectionId() != null) {
             return vp.getDirectionId();
         }
-        if (vp.getTripId() != null) {
-            return tripDirections.get(vp.getTripId());
-        }
-        return null;
+        return reference.directionOfTrip(vp.getTripId());
     }
 
     /**
@@ -179,9 +223,8 @@ public class DelayPredictorApp {
      * route+direction, or null when there is no schedule or travel-time entry
      * to compare against (nothing meaningful to say).
      */
-    private static String toPrediction(Windowed<String> windowedKey, Map<String, VehicleSnapshot> vehicles,
-                                       TimescaleDBClient db, Map<String, Double> travelTimes,
-                                       Map<String, Integer> stopCounts) {
+    static String toPrediction(Windowed<String> windowedKey, Map<String, VehicleSnapshot> vehicles,
+                               ReferenceData reference) {
         String key = windowedKey.key();
         int split = key.lastIndexOf(':');
         String routeId = key.substring(0, split);
@@ -189,17 +232,20 @@ public class DelayPredictorApp {
         long windowStart = windowedKey.window().start();
         long windowEnd = windowedKey.window().end();
 
+        // windowStart is GPS time now, so this is the hour the buses were
+        // actually on the road, not the hour the records were processed.
         int hourOfDay = ZonedDateTime.ofInstant(Instant.ofEpochMilli(windowStart), TORONTO).getHour();
-        OptionalDouble scheduled = db.getScheduledHeadway(routeId, hourOfDay);
-        if (scheduled.isEmpty()) {
-            log.debug("no scheduled headway for route={} hour={}; skipping window", routeId, hourOfDay);
+        ReferenceData.ScheduledHeadway scheduled = reference.scheduledHeadway(routeId, directionId, hourOfDay);
+        if (scheduled == null) {
+            log.debug("no scheduled headway for {} hour={}; skipping window", key, hourOfDay);
             return null;
         }
-        Double travelMinutes = travelTimes.get(key);
-        if (travelMinutes == null || travelMinutes <= 0) {
+        OptionalDouble travel = reference.travelMinutes(routeId, directionId);
+        if (travel.isEmpty()) {
             log.debug("no travel time for {}; skipping window", key);
             return null;
         }
+        double travelMinutes = travel.getAsDouble();
 
         int vehicleCount = vehicles.size();
         if (vehicleCount < 1) {
@@ -210,10 +256,18 @@ public class DelayPredictorApp {
         // however many vehicles are currently running it. Fewer vehicles than
         // scheduled -> larger gaps -> positive delay score.
         double actualHeadway = travelMinutes / vehicleCount;
-        double scheduledHeadway = scheduled.getAsDouble();
+        double scheduledHeadway = scheduled.minutes();
         double delayScore = actualHeadway - scheduledHeadway;
 
-        BunchingResult bunch = detectBunching(vehicles, travelMinutes, stopCounts.get(key));
+        List<Integer> positions = new ArrayList<>(vehicleCount);
+        for (VehicleSnapshot vs : vehicles.values()) {
+            Integer pos = reference.trunkPosition(routeId, directionId, vs.tripId, vs.stopSequence);
+            if (pos != null) {
+                positions.add(pos);
+            }
+        }
+        BunchingDetector.Result bunch = BunchingDetector.detect(
+                positions, travelMinutes, reference.trunkStopCount(routeId, directionId));
 
         ObjectNode json = MAPPER.createObjectNode();
         json.put("route_id", routeId);
@@ -223,63 +277,24 @@ public class DelayPredictorApp {
         json.put("vehicle_count", vehicleCount);
         json.put("actual_headway_minutes", round2(actualHeadway));
         json.put("scheduled_headway_minutes", round2(scheduledHeadway));
+        json.put("scheduled_headway_source",
+                scheduled.source() == ReferenceData.HeadwaySource.DIRECTION ? "direction" : "route_fallback");
         json.put("delay_score", round2(delayScore));
-        if (bunch.minGapMinutes != null) {
-            json.put("min_gap_minutes", round2(bunch.minGapMinutes));
+        if (bunch.minGapMinutes() != null) {
+            json.put("min_gap_minutes", round2(bunch.minGapMinutes()));
         } else {
             json.putNull("min_gap_minutes");
         }
-        json.put("bunching", bunch.bunching);
+        json.put("bunching", bunch.bunching());
+        json.put("bunching_vehicle_count", bunch.placedVehicles());
         json.put("computed_at", System.currentTimeMillis());
 
-        log.info("route={} dir={} window=[{}..{}] vehicles={} actual={}m scheduled={}m "
-                        + "delay_score={} bunching={}",
-                routeId, directionId, windowStart, windowEnd, vehicleCount,
-                round2(actualHeadway), round2(scheduledHeadway), round2(delayScore), bunch.bunching);
+        log.info("route={} dir={} window=[{}..{}] vehicles={} actual={}m scheduled={}m ({}) "
+                        + "delay_score={} bunching={} (placed {}/{})",
+                routeId, directionId, windowStart, windowEnd, vehicleCount, round2(actualHeadway),
+                round2(scheduledHeadway), scheduled.source(), round2(delayScore), bunch.bunching(),
+                bunch.placedVehicles(), vehicleCount);
         return json.toString();
-    }
-
-    /**
-     * Looks at how evenly the vehicles are spaced along the route (by stop
-     * sequence). A route can have a normal average headway yet still run
-     * bunched: several vehicles clumped together, then a long gap. We flag that
-     * when the closest consecutive pair is far tighter than the average spacing.
-     * The minutes figure is scaled from stops using the route's travel time.
-     */
-    private static BunchingResult detectBunching(Map<String, VehicleSnapshot> vehicles,
-                                                 double travelMinutes, Integer stopCount) {
-        int n = vehicles.size();
-        if (n < 2) {
-            return new BunchingResult(null, false);
-        }
-
-        List<Integer> sequences = new ArrayList<>(n);
-        for (VehicleSnapshot vs : vehicles.values()) {
-            sequences.add(vs.stopSequence);
-        }
-        Collections.sort(sequences);
-
-        int minGapStops = Integer.MAX_VALUE;
-        for (int i = 1; i < sequences.size(); i++) {
-            minGapStops = Math.min(minGapStops, sequences.get(i) - sequences.get(i - 1));
-        }
-        int span = sequences.get(sequences.size() - 1) - sequences.get(0);
-
-        Double minGapMinutes = null;
-        if (stopCount != null && stopCount > 0) {
-            double minutesPerStop = travelMinutes / stopCount;
-            minGapMinutes = minGapStops * minutesPerStop;
-        }
-
-        boolean bunching = false;
-        if (n >= MIN_VEHICLES_FOR_BUNCHING && span > 0) {
-            double averageGapStops = (double) span / (sequences.size() - 1);
-            bunching = minGapStops < BUNCHING_RATIO * averageGapStops;
-        }
-        return new BunchingResult(minGapMinutes, bunching);
-    }
-
-    private record BunchingResult(Double minGapMinutes, boolean bunching) {
     }
 
     @SuppressWarnings("unchecked")

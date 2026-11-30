@@ -4,6 +4,11 @@
 > little Kafka Streams or distributed stream-processing background. Code quotes are
 > from the actual source. The delay math here is deliberately simplified — that's
 > acknowledged head-on in §2 and §4 rather than dressed up.
+>
+> **Update:** the code has moved on since these notes. Commit `c8fe80b` replaced the
+> count-based score with travel-time headway, and `02b-delay-predictor-hardening.md`
+> covers the follow-up: event-time windows, per-direction schedules, branch-aware
+> bunching, and in-memory reference data. Read `02b` for the current behaviour.
 
 ---
 
