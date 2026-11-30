@@ -207,15 +207,25 @@ def main():
     # that shape only.
     shape_trip_counts = defaultdict(lambda: defaultdict(int))
     first_trip_of_shape = {}
+    # One representative trip per shape_id, across all routes. The delay
+    # predictor uses its stop pattern to translate a live vehicle's
+    # (trip -> shape, current_stop_sequence) into an actual stop_id, because a
+    # stop_sequence only means something within one shape: seq 20 on one
+    # branch of a route is a different place than seq 20 on another.
+    shape_rep_trip = {}
     for row in read_csv(zf, "trips.txt"):
         trip_id = row["trip_id"]
         route_id = row["route_id"]
         direction = row.get("direction_id", "")
+        trip_shape = row.get("shape_id", "").strip()
         all_trips.append((
             trip_id,
             route_id,
             int(direction) if direction.strip() else None,
+            trip_shape or None,
         ))
+        if trip_shape:
+            shape_rep_trip.setdefault(trip_shape, trip_id)
 
         if route_id in routes:
             short_name = routes[route_id][0] or route_id
@@ -252,7 +262,8 @@ def main():
         )
     print(f"  {len(stops)} stops", flush=True)
 
-    all_trip_to_route = {trip_id: route_id for trip_id, route_id, _ in all_trips}
+    all_trip_to_route = {trip_id: route_id for trip_id, route_id, _, _ in all_trips}
+    rep_trip_to_shape = {trip_id: shape_id for shape_id, trip_id in shape_rep_trip.items()}
 
     print("parsing stop_times.txt (streaming, this is the big one) ...", flush=True)
     # One pass accumulates three things: the first and last stop of each trip
@@ -265,6 +276,8 @@ def main():
     # (route short name, direction) -> [(stop_sequence, stop_id)] from that
     # pair's single representative trip (dominant shape) only.
     rep_route_stops = defaultdict(list)
+    # shape_id -> [(stop_sequence, stop_id)] from that shape's representative trip.
+    shape_stops = defaultdict(list)
     rows = 0
     for row in read_csv(zf, "stop_times.txt"):
         rows += 1
@@ -279,6 +292,12 @@ def main():
             seq_raw = row.get("stop_sequence", "").strip()
             if seq_raw:
                 rep_route_stops[rep_key].append((int(seq_raw), row["stop_id"]))
+
+        rep_shape = rep_trip_to_shape.get(trip_id)
+        if rep_shape is not None:
+            seq_raw = row.get("stop_sequence", "").strip()
+            if seq_raw:
+                shape_stops[rep_shape].append((int(seq_raw), row["stop_id"]))
 
         arrival = row.get("arrival_time", "").strip()
         if not arrival:
@@ -323,8 +342,21 @@ def main():
         short_name = routes[route_id][0] or route_id
         trips_per_hour[(short_name, parse_hour(arrival), direction)] += 1
 
-    # Headway is a per-direction quantity: summing both directions would halve
-    # it artificially. Use the busier direction's trip count per (route, hour).
+    # Per-direction headway: what the delay predictor compares against, since
+    # it measures actual headway per direction too. Directions can differ a
+    # lot (peak-direction service, one-way short turns), so comparing one
+    # direction against the other direction's schedule invents delay.
+    direction_headways = {
+        (route, int(direction) if str(direction).strip() else 0, hour): 60.0 / count
+        for (route, hour, direction), count in trips_per_hour.items()
+        if count > 0
+    }
+    print(f"computed {len(direction_headways)} (route, direction, hour) headway entries", flush=True)
+
+    # Route-level headway (kept for the crowding estimator, and as the delay
+    # predictor's fallback). Headway is a per-direction quantity: summing both
+    # directions would halve it artificially, so use the busier direction's
+    # trip count per (route, hour).
     max_dir_count = defaultdict(int)
     for (route, hour, _), count in trips_per_hour.items():
         key = (route, hour)
@@ -389,10 +421,35 @@ def main():
 
         cur.execute(
             """
+            CREATE TABLE IF NOT EXISTS scheduled_headways_by_direction (
+              route_id TEXT NOT NULL,
+              direction_id INTEGER NOT NULL,
+              hour_of_day INTEGER NOT NULL,
+              scheduled_headway_minutes DOUBLE PRECISION NOT NULL,
+              PRIMARY KEY (route_id, direction_id, hour_of_day)
+            );
+            """
+        )
+
+        cur.execute(
+            """
             CREATE TABLE IF NOT EXISTS trips (
               trip_id TEXT PRIMARY KEY,
               route_id TEXT NOT NULL,
               direction_id INTEGER
+            );
+            """
+        )
+        # Added later; ADD COLUMN IF NOT EXISTS upgrades an existing table in place.
+        cur.execute("ALTER TABLE trips ADD COLUMN IF NOT EXISTS shape_id TEXT;")
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shape_stops (
+              shape_id TEXT NOT NULL,
+              stop_sequence INTEGER NOT NULL,
+              stop_id TEXT NOT NULL,
+              PRIMARY KEY (shape_id, stop_sequence)
             );
             """
         )
@@ -441,6 +498,8 @@ def main():
         # Full refresh: stale rows from a previous feed version would
         # otherwise linger forever, since we only upsert below.
         cur.execute("DELETE FROM scheduled_headways;")
+        cur.execute("DELETE FROM scheduled_headways_by_direction;")
+        cur.execute("DELETE FROM shape_stops;")
         cur.execute("DELETE FROM trips;")
         cur.execute("DELETE FROM station_feeder_routes;")
         cur.execute("DELETE FROM route_travel_times;")
@@ -465,8 +524,32 @@ def main():
 
         psycopg2.extras.execute_values(
             cur,
-            "INSERT INTO trips (trip_id, route_id, direction_id) VALUES %s ON CONFLICT (trip_id) DO NOTHING",
+            "INSERT INTO trips (trip_id, route_id, direction_id, shape_id) VALUES %s "
+            "ON CONFLICT (trip_id) DO NOTHING",
             all_trips,
+            page_size=5000,
+        )
+
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO shape_stops (shape_id, stop_sequence, stop_id) VALUES %s "
+            "ON CONFLICT (shape_id, stop_sequence) DO NOTHING",
+            [
+                (shape_id, seq, stop_id)
+                for shape_id, seq_stops in shape_stops.items()
+                for seq, stop_id in seq_stops
+            ],
+            page_size=5000,
+        )
+
+        psycopg2.extras.execute_values(
+            cur,
+            "INSERT INTO scheduled_headways_by_direction "
+            "(route_id, direction_id, hour_of_day, scheduled_headway_minutes) VALUES %s",
+            [
+                (route, direction, hour, round(headway, 2))
+                for (route, direction, hour), headway in direction_headways.items()
+            ],
             page_size=5000,
         )
 
@@ -506,7 +589,9 @@ def main():
     conn.close()
 
     print(f"\nloaded {len(routes)} routes, {len(all_trips)} trips, "
-          f"{len(headways)} scheduled headway rows, {len(travel_times)} "
+          f"{len(headways)} scheduled headway rows, "
+          f"{len(direction_headways)} per-direction headway rows, "
+          f"{len(shape_stops)} shape stop patterns, {len(travel_times)} "
           f"travel-time rows, and {len(feeders)} feeder-route rows "
           f"({len(station_ids)} subway stations) into TimescaleDB")
 
@@ -535,6 +620,13 @@ def main():
             found = True
     if not found:
         print("  (no headway entries found for route 504)")
+
+    print("\nroute 504 (King) scheduled headways by direction, 08:00 and 17:00:")
+    for direction in (0, 1):
+        am = direction_headways.get(("504", direction, 8))
+        pm = direction_headways.get(("504", direction, 17))
+        print(f"  direction {direction}: {am if am is None else round(am, 2)} / "
+              f"{pm if pm is None else round(pm, 2)} min")
 
     print("\nroute 504 (King) one-way travel time by direction:")
     found = False

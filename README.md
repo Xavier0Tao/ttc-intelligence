@@ -87,7 +87,7 @@ One TTC-specific wrinkle: the live feed populates `trip_id` and `current_stop_se
 
 ## Static data (TimescaleDB)
 
-The `gtfs-loader` downloads the City of Toronto's **merged GTFS** feed (all modes — subway, streetcar, bus) and full-refreshes four tables: `routes`, `trips` (direction lookup), `scheduled_headways` (per route number per hour, weekday service, busier direction), and `station_feeder_routes` — a geospatial mapping of which surface routes stop within 300 m (haversine) of each of the 70 subway stations. Subway stations are identified as parent stations of `route_type=1`-served platforms, because `location_type=1` alone also marks bus terminal loops in the TTC feed.
+The `gtfs-loader` downloads the City of Toronto's **merged GTFS** feed (all modes — subway, streetcar, bus) and full-refreshes its tables, including `routes`, `trips` (direction and shape lookup), `scheduled_headways` (per route number per hour, weekday service, busier direction), `scheduled_headways_by_direction` (the same, per direction, used by the delay predictor), `route_travel_times`, `route_stops`, `shape_stops` (stop pattern per shape, for placing vehicles on branched routes), and `station_feeder_routes` — a geospatial mapping of which surface routes stop within 300 m (haversine) of each of the 70 subway stations. Subway stations are identified as parent stations of `route_type=1`-served platforms, because `location_type=1` alone also marks bus terminal loops in the TTC feed.
 
 ## Local setup
 
