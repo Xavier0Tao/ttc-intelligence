@@ -133,9 +133,13 @@ Same Kafka toolkit, but the services use it very differently, because their work
 | D2 | `NoSuchFieldError` mid-processing → SHUTDOWN_CLIENT | Pinned `jackson-databind:2.16` mixed with transitive `jackson-core:2.14` | Delete the pin; leave a tombstone comment | Multi-artifact libs move in lockstep or not at all (P6) |
 | D3 | `UnsatisfiedLinkError` at first window write | RocksDB (C++/JNI) needs libstdc++; Alpine (musl) lacks it | `apk add libstdc++` in runtime stage | Native tail fires at first *use*; smoke-test the stateful path (P6) |
 | D4 | (decision) framework choice | — | Plain Kafka Streams, no Spring | Choose runtime by computation shape: windowed stateful → Streams (P10) |
-| D5 | (decision) window sizing | — | 5-min tumbling, 30s grace | Window = phenomenon timescale; grace = measured out-of-orderness |
+| D5 | (decision) window sizing | — | 5-min tumbling, 30s grace (60s since H1) | Window = phenomenon timescale; grace = measured out-of-orderness |
 | D6 | Routes with no schedule row emit nothing | Score is defined as a comparison; no baseline = nothing true to emit | Drop the window (return null) | Silent drop was logged at `debug` — the accepted-gap-but-invisible half-bug (P2) |
 | D7 | (see I4 inherited) JSON records on input topic | — | `LogAndContinue` handler | Format migration must plan for bytes already written |
+| H1 | Ghost vehicles: stale GPS rows republished every poll counted as running → delay under-reported | Windows used Kafka produce time (default extractor), not GPS fix time | Custom `TimestampExtractor` on GPS time, guards for missing/future clocks; stale rows now drop as late | Window by when it happened, not when you heard about it. One fast clock can close every window — guard stream time (`02b`) |
+| H2 | Quiet direction shows phantom delay | Actual headway per direction, schedule per route (busier direction) | New `scheduled_headways_by_direction`; fallback to old table flagged in output | Both sides of a comparison need the same grain (`02b`) |
+| H3 | False/missed bunching on branched routes | Raw `stop_sequence` compared across shapes; seq N means a different stop on each branch | (trip→shape, seq) → stop_id → position on main path; unplaceable vehicles skipped | An index only means something inside what it indexes (cf. G7) (`02b`) |
+| H4 | DB query on stream thread per window; DB outage = silent empty output | Schedule lookup left as per-window JDBC call | Immutable `ReferenceData` snapshot, background refresh, atomic swap, keep old on bad reload | No blocking I/O on the hot path for near-static data; copy-on-write for consistent reads (P10) (`02b`) |
 
 ### GTFS loader (Python) — deep doc: `05-gtfs-loader.md` _(pending)_
 
