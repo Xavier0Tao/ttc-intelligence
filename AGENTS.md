@@ -61,7 +61,7 @@ Schema Registry `:8081`, Redis, TimescaleDB. Gateway `:8080`, dashboard `:3000`.
 - `make kafka-read[-delays|-crowding|-alerts|-ripple]`, `make api-test`
 - Java: `cd <service> && mvn clean package` (tests: `mvn test`; only `delay-predictor` has tests so far)
 - Dashboard: `cd dashboard && npm run lint && npm test` (ESLint + Vitest/RTL; feed state logic lives in pure `src/feedState.js`)
-- CI: `.github/workflows/ci.yml` runs `mvn verify` per Java module (Java 17 matrix) and `go vet/build/test` for ingestion on every PR and push to main. plus `npm ci` + `npm run build` for the dashboard (lockfile committed; no lint/tests yet).
+- CI: `.github/workflows/ci.yml` runs `mvn verify` per Java module (Java 17 matrix) and `go vet/build/test` for ingestion on every PR and push to main, plus `npm ci`, `npm run lint`, `npm test` and `npm run build` for the dashboard (lockfile committed).
 - **Verify at realistic volume:** ~1,400–2,000 vehicles per 15s poll. "Messages are flowing"
   is not enough — check the rate and the vehicle count on the map.
 
@@ -79,7 +79,7 @@ Schema Registry `:8081`, Redis, TimescaleDB. Gateway `:8080`, dashboard `:3000`.
 - 2026-12-02 · `AGENTS.md` is the shared AI memory; `CLAUDE.md` just imports it · one file for every tool; no symlink (unreliable on Windows git).
 
 ## Current status (overwrite this section each session)
-_As of 2026-12-17 (PR #3 adds GitHub Actions CI: 4 Java modules, Go ingestion, dashboard build)._
+_As of 2026-12-17 (last merged: PR #3 GitHub Actions CI, PR #4 dashboard lint + tests; main CI green on all 6 jobs)._
 - All six services run end-to-end via `make up`; dashboard shows live vehicles, delays, alerts, ripples.
 - Delay predictor hardened: event-time extractor, per-direction schedules, branch-aware bunching, cached reference data; has unit + topology tests.
 - Learning docs written: 01–04, 02b, bugs-and-lessons, story-bank (interview stories). Pending: 00 request-trace (draft exists), 05 gtfs-loader, 06 api-gateway, 07 dashboard.
@@ -87,7 +87,7 @@ _As of 2026-12-17 (PR #3 adds GitHub Actions CI: 4 Java modules, Go ingestion, d
 ## Open items / known debt
 - **Ripple alerts never retract** when the source alert clears — needs tombstones through the pipeline. Stopgap: 30-min Redis TTL.
 - **README is partly stale:** the "Processing services and API gateway" and "Dashboard" sections still say "stubs" / "not yet scaffolded".
-- No tests yet for crowding-estimator, ripple-detector, api-gateway. Dashboard has lint + a few focused tests (PR #4).
+- No tests yet for crowding-estimator, ripple-detector, api-gateway. Dashboard has lint + a few focused tests.
 - `k8s/` manifests not written (planned after Compose is stable).
 - Open question: whether to migrate processing from Kafka Streams to Flink.
 
@@ -97,3 +97,4 @@ _As of 2026-12-17 (PR #3 adds GitHub Actions CI: 4 Java modules, Go ingestion, d
 - 2026-12-16 · Claude Code · imported story-bank.md into docs/learning; reframed I4/A1 ledger lessons.
 - 2026-12-17 · Claude Code · added GitHub Actions CI (4 Java modules + Go); removed stale HANDOFF.md; committed dashboard lockfile + CI build job.
 - 2026-12-17 · Claude Code · dashboard ESLint + Vitest tests (feed state, DelayPanel), wired into CI.
+- 2026-12-17 · Claude Code · merged PRs #3 and #4; fixed stale CI line in AGENTS.md.
