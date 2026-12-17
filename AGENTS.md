@@ -60,6 +60,7 @@ Schema Registry `:8081`, Redis, TimescaleDB. Gateway `:8080`, dashboard `:3000`.
 - `make load-gtfs` — refresh static schedule; `make inject-alert` — demo NO_SERVICE alert
 - `make kafka-read[-delays|-crowding|-alerts|-ripple]`, `make api-test`
 - Java: `cd <service> && mvn clean package` (tests: `mvn test`; only `delay-predictor` has tests so far)
+- CI: `.github/workflows/ci.yml` runs `mvn verify` per Java module (Java 17 matrix) and `go vet/build/test` for ingestion on every PR and push to main. Dashboard not in CI until a `package-lock.json` is committed.
 - **Verify at realistic volume:** ~1,400–2,000 vehicles per 15s poll. "Messages are flowing"
   is not enough — check the rate and the vehicle count on the map.
 
@@ -73,6 +74,7 @@ Schema Registry `:8081`, Redis, TimescaleDB. Gateway `:8080`, dashboard `:3000`.
 - Gateway stores crowding as separate `crowding:{id}` keys, joined at read time · avoids read-modify-write races.
 - Gateway rebuilds Redis on boot by replaying compacted topics from `earliest` with a fresh group · Redis isn't persistent.
 - Dashboard prunes stale vehicles by client receipt time, not feed timestamp · feed GPS timestamps are normally minutes old.
+- 2026-12-17 · CI builds each Maven module standalone (matrix), full checkout · no root pom, and modules read `../schemas`.
 - 2026-12-02 · `AGENTS.md` is the shared AI memory; `CLAUDE.md` just imports it · one file for every tool; no symlink (unreliable on Windows git).
 
 ## Current status (overwrite this section each session)
@@ -91,3 +93,4 @@ _As of 2026-12-02 (last merged: PR #1, delay-predictor hardening)._
 ## Session log (append-only, one line each: date · tool · what)
 - 2026-11-29 · Claude Code · delay-predictor hardening (H1–H4) merged as PR #1.
 - 2026-12-02 · Claude (chat) · created AGENTS.md + CLAUDE.md as shared AI memory.
+- 2026-12-17 · Claude Code · added GitHub Actions CI (4 Java modules + Go); removed stale HANDOFF.md.
