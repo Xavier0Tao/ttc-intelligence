@@ -78,7 +78,7 @@ Schema Registry `:8081`, Redis, TimescaleDB. Gateway `:8080`, dashboard `:3000`.
 - 2026-12-02 · `AGENTS.md` is the shared AI memory; `CLAUDE.md` just imports it · one file for every tool; no symlink (unreliable on Windows git).
 
 ## Current status (overwrite this section each session)
-_As of 2026-12-16 (last merged: PR #1, delay-predictor hardening)._
+_As of 2026-12-17 (PR #3 adds GitHub Actions CI: 4 Java modules + Go ingestion)._
 - All six services run end-to-end via `make up`; dashboard shows live vehicles, delays, alerts, ripples.
 - Delay predictor hardened: event-time extractor, per-direction schedules, branch-aware bunching, cached reference data; has unit + topology tests.
 - Learning docs written: 01–04, 02b, bugs-and-lessons, story-bank (interview stories). Pending: 00 request-trace (draft exists), 05 gtfs-loader, 06 api-gateway, 07 dashboard.
