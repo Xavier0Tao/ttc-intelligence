@@ -60,6 +60,7 @@ Schema Registry `:8081`, Redis, TimescaleDB. Gateway `:8080`, dashboard `:3000`.
 - `make load-gtfs` — refresh static schedule; `make inject-alert` — demo NO_SERVICE alert
 - `make kafka-read[-delays|-crowding|-alerts|-ripple]`, `make api-test`
 - Java: `cd <service> && mvn clean package` (tests: `mvn test`; only `delay-predictor` has tests so far)
+- Dashboard: `cd dashboard && npm run lint && npm test` (ESLint + Vitest/RTL; feed state logic lives in pure `src/feedState.js`)
 - CI: `.github/workflows/ci.yml` runs `mvn verify` per Java module (Java 17 matrix) and `go vet/build/test` for ingestion on every PR and push to main. plus `npm ci` + `npm run build` for the dashboard (lockfile committed; no lint/tests yet).
 - **Verify at realistic volume:** ~1,400–2,000 vehicles per 15s poll. "Messages are flowing"
   is not enough — check the rate and the vehicle count on the map.
@@ -86,7 +87,7 @@ _As of 2026-12-17 (PR #3 adds GitHub Actions CI: 4 Java modules, Go ingestion, d
 ## Open items / known debt
 - **Ripple alerts never retract** when the source alert clears — needs tombstones through the pipeline. Stopgap: 30-min Redis TTL.
 - **README is partly stale:** the "Processing services and API gateway" and "Dashboard" sections still say "stubs" / "not yet scaffolded".
-- No tests yet for crowding-estimator, ripple-detector, api-gateway.
+- No tests yet for crowding-estimator, ripple-detector, api-gateway. Dashboard has lint + a few focused tests (PR #4).
 - `k8s/` manifests not written (planned after Compose is stable).
 - Open question: whether to migrate processing from Kafka Streams to Flink.
 
@@ -95,3 +96,4 @@ _As of 2026-12-17 (PR #3 adds GitHub Actions CI: 4 Java modules, Go ingestion, d
 - 2026-12-02 · Claude (chat) · created AGENTS.md + CLAUDE.md as shared AI memory.
 - 2026-12-16 · Claude Code · imported story-bank.md into docs/learning; reframed I4/A1 ledger lessons.
 - 2026-12-17 · Claude Code · added GitHub Actions CI (4 Java modules + Go); removed stale HANDOFF.md; committed dashboard lockfile + CI build job.
+- 2026-12-17 · Claude Code · dashboard ESLint + Vitest tests (feed state, DelayPanel), wired into CI.
